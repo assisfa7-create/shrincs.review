@@ -15,9 +15,23 @@ pub const ROUTES: &[Route] = &[
 ];
 
 fn snapshot(ctx: &Ctx, _: &TaskRequest) -> Res<Reply> {
-    // With the snapshot service, this request holds only a reader, and building can write.
-    let writer = ctx.db.released(|| Ok(writer_ctx(ctx)))?;
-    Ok(Reply::json(200, &build_snapshot(writer.as_ref().unwrap_or(ctx), 500, false)?))
+    // With the snapshot service, this request holds only a reader: build on the reader, then briefly acquire the writer inside
+    // `released` only if deferred throughput audits need recording so we never hold writer + reader locks simultaneously.
+    if ctx.db.is_reader() && ctx.app.snapshots.get().is_some() {
+        let view = ctx.deferring_throughput_audit(ctx.now());
+        let body = build_snapshot(&view, 500, false)?;
+        let people = view.deferred_throughput();
+        if !people.is_empty() {
+            ctx.db.released(|| {
+                if let Some(writer) = writer_ctx(ctx) {
+                    crate::people::record_throughput_changes(&writer, &people)?;
+                }
+                Ok(())
+            })?;
+        }
+        return Ok(Reply::json(200, &body));
+    }
+    Ok(Reply::json(200, &build_snapshot(ctx, 500, false)?))
 }
 
 fn live_status(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {

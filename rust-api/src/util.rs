@@ -138,8 +138,9 @@ pub fn base64url(b: &[u8]) -> String {
 }
 /// Constant-time comparison.
 pub fn safe_equal(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
     let (a, b) = (js::to_utf8(a), js::to_utf8(b));
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+    bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
 pub fn format_id(prefix: &str, n: i64) -> String {

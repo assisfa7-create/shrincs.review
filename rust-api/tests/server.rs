@@ -916,3 +916,62 @@ async fn the_binary_exits_on_sigterm() {
     let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_shrincs-api")).env_clear().envs(&s.env).env("GITHUB_API_BASE", "https://api.github.com").output().await.unwrap();
     assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).trim()), (Some(1), "task api failed to start: GITHUB_API_BASE is not on 127.0.0.1: set ALLOW_REAL_CLIENTS=1 to allow that"));
 }
+
+/// Regression tests for PR #47759 review findings:
+/// 1) `/healthz` joins all X-Forwarded-For headers (empty leading header cannot bypass rate limit).
+/// 2) Anonymous read-only MCP calls (`tools/list`, `initialize`) do not wait on the SQLite writer lock.
+/// 3) Shutdown interrupting a pending MCP upload returns HTTP 503 with JSON-RPC error `-32000` (`unavailable: shutting-down`).
+/// 4) `Class::Other` uses one unified admission budget across permit + turn waits and returns capacity on cancellation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_regression_healthz_mcp_and_other_budget() {
+    let mut api = Start::new(0).set("MAX_CONNECTIONS", "32").go().await;
+    // 1) Exhaust /healthz burst (20) for 198.51.100.7, then verify a spoofed leading empty X-Forwarded-For cannot bypass 429.
+    for _ in 0..20 {
+        let r = api.http.get(format!("http://{}/healthz", api.addr)).header("x-forwarded-for", "198.51.100.7").send().await.unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    let mut s = raw(&api, "GET /healthz HTTP/1.1\r\nhost: x\r\nx-forwarded-for: \r\nx-forwarded-for: 198.51.100.7\r\nconnection: close\r\n\r\n").await;
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await.unwrap();
+    let txt = String::from_utf8_lossy(&buf);
+    assert!(txt.starts_with("HTTP/1.1 429") && txt.to_lowercase().contains("retry-after: 5"), "{txt}");
+
+    // 2) Anonymous MCP tools/list runs on Lane::Read and completes promptly even while the SQLite writer is held.
+    let server = api.server.upgrade().unwrap();
+    let busy = Db::hold(&server.writer);
+    let t = Instant::now();
+    let r = api.http.post(format!("http://{}/api/v1/mcp", api.addr))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2025-06-18")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(t.elapsed() < Duration::from_secs(2), "MCP tools/list stalled on writer: {:?}", t.elapsed());
+
+    // 4) Unified Class::Other budget at MAX_CONNECTIONS=32 -> bound(Other) = 8.
+    // Fill all 8 Other slots while writer is held; 9th must get 503 immediately, and cancelling them must restore capacity.
+    let mut others = Vec::new();
+    for _ in 0..8 {
+        others.push(raw(&api, "POST /api/v1/auth/device/start HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\n\r\n").await);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let ninth = api.http.post(format!("http://{}/api/v1/auth/device/start", api.addr)).send().await.unwrap();
+    assert_eq!(ninth.status(), 503, "9th Class::Other request should be refused once unified budget (8) is full");
+    drop(others);
+    drop(busy);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = api.http.post(format!("http://{}/api/v1/auth/device/start", api.addr)).send().await.unwrap();
+    assert_eq!(after.status(), 200, "capacity must return after cancellation/completion");
+    drop(server);
+
+    // 3) Shutdown interrupting an incomplete MCP body upload returns HTTP 503 JSON-RPC error -32000.
+    let mut mcp_stream = raw(&api, "POST /api/v1/mcp HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    api.signal.stop();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), mcp_stream.read_to_end(&mut out)).await.unwrap();
+    let body_text = String::from_utf8_lossy(&out);
+    assert!(body_text.starts_with("HTTP/1.1 503") && body_text.contains(r#""code":-32000"#) && body_text.contains("unavailable: shutting-down"), "{body_text}");
+    assert_eq!(api.end.take().unwrap().await.unwrap(), Ok(true));
+}

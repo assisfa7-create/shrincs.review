@@ -561,7 +561,7 @@ pub fn handle_event(ctx: &Ctx, ev: &Object, request_id: &str) -> Res<Value> {
             if ctx.flags.content_sync {
                 return Ok(json!({ "sync": ctx.call("contentSync", "trigger", &[json!(after)])? }));
             }
-            Ok(json!({ "reimported": import_repo(ctx, request_id, "internal:push", None, true)? }))
+            Ok(json!({ "reimported": ctx.replacing(|ctx| import_repo(ctx, request_id, "internal:push", None, true))? }))
         }
         Some("ledger.post") => {
             let entry = LedgerInput {

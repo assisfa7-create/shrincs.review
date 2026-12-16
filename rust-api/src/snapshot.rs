@@ -351,6 +351,7 @@ pub fn export_data(ctx: &Ctx, dir: &Path, segment_size: usize) -> Res<Value> {
         let snap = segments(view, None, true)?;
         Ok((snap, all_audit(&ctx.db)?, follow_up_items(view, None), question_views(view, None)?))
     })?;
+    ctx.db.end_snapshot();
     let (ledger_count, ledger_max_seq) = ledger_watermark(&snap);
     let mut files: Vec<Value> = vec![];
     let mut put = |kind: &str, value: &Value, seqs: Option<(i64, i64)>| -> Res {

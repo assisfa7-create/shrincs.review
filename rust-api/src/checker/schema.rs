@@ -1,6 +1,6 @@
 //! Front-matter schemas per record type (01 §3, §11.2, §11.4; 02 §7.1, §7.4). Mirrors checker/src/schema.ts, with the field
 //! checks of fields.ts and the patterns of ids.ts. Rule codes are stable (schema.*).
-use super::{frontmatter::has_forbidden_chars, issues::{Issue, err, flag}, model::{AUTONOMY, EVIDENCE_METHODS, MAX_SUBAGENTS, SEVERITIES, STRATA, TIERS}};
+use super::{frontmatter::has_forbidden_chars, issues::{Issue, err, flag}, model::{AUTONOMY, EVIDENCE_METHODS, MAX_SUBAGENTS, SEVERITIES, STRATA, TIERS}, yaml::NonFinite};
 use crate::{js, util::Object};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -62,6 +62,7 @@ type Spec = IndexMap<&'static str, (bool, V)>;
 
 struct Check<'a> {
     path: &'a str,
+    nonfinite: &'a HashMap<String, NonFinite>,
     out: Vec<Issue>,
 }
 
@@ -126,9 +127,10 @@ impl Check<'_> {
                 Some(n) if n < *min as f64 || n > *max as f64 => self.bad("schema.range", f, format!("must be between {min} and {max}")),
                 _ => {}
             },
-            V::Prob => match v.as_f64() {
-                None => self.bad("schema.type", f, "must be a number"),
-                Some(n) if !(0.0..=1.0).contains(&n) => self.bad("schema.range", f, "must be between 0 and 1"),
+            V::Prob => match (v.as_f64(), self.nonfinite.get(f)) {
+                (_, Some(NonFinite::Inf)) => self.bad("schema.range", f, "must be between 0 and 1"),
+                (None, _) => self.bad("schema.type", f, "must be a number"),
+                (Some(n), _) if !(0.0..=1.0).contains(&n) => self.bad("schema.range", f, "must be between 0 and 1"),
                 _ => {}
             },
             // ISO date (YYYY-MM-DD) or ISO date-time with zone. YAML core schema keeps these as strings.
@@ -163,7 +165,7 @@ impl Check<'_> {
             }
             V::AnyOf(what, checks) => {
                 let passes = |check: &V| {
-                    let mut probe = Check { path: self.path, out: vec![] };
+                    let mut probe = Check { path: self.path, nonfinite: self.nonfinite, out: vec![] };
                     probe.value(v, check, f);
                     probe.out.is_empty()
                 };
@@ -200,7 +202,12 @@ impl Check<'_> {
         for (name, (required, check)) in spec {
             let field = format!("{prefix}{name}");
             match data.get(*name) {
-                None | Some(Value::Null) => {
+                None => {
+                    if *required {
+                        self.bad("schema.required", &field, "is required");
+                    }
+                }
+                Some(Value::Null) if !self.nonfinite.contains_key(&field) => {
                     if *required {
                         self.bad("schema.required", &field, "is required");
                     }
@@ -496,10 +503,9 @@ const INHERITED: [&str; 12] = [
     "__lookupGetter__", "__lookupSetter__",
 ];
 
-/// Validate one record's front matter. Errors for missing/wrong-typed fields, derived fields,
-/// control characters and ID/file mismatches; flags for unknown top-level fields. `kind` is a `RecordKind`.
-pub fn validate_record(kind: &str, path: &str, data: &Object) -> Vec<Issue> {
-    let mut c = Check { path, out: vec![] };
+/// Validate one record's front matter, rejecting YAML `.nan` / `±.inf` scalars even on optional fields.
+pub fn validate_record_with_nonfinite(kind: &str, path: &str, data: &Object, nonfinite: &HashMap<String, NonFinite>) -> Vec<Issue> {
+    let mut c = Check { path, nonfinite, out: vec![] };
     let Some(spec) = SCHEMAS.get(kind) else { return c.out };
     for (k, v) in data {
         c.control_text(k, "<key>");
@@ -520,6 +526,12 @@ pub fn validate_record(kind: &str, path: &str, data: &Object) -> Vec<Issue> {
     }
     semantic_checks(kind, data, path, &mut c.out);
     c.out
+}
+
+/// Validate one record's front matter. Errors for missing/wrong-typed fields, derived fields,
+/// control characters and ID/file mismatches; flags for unknown top-level fields. `kind` is a `RecordKind`.
+pub fn validate_record(kind: &str, path: &str, data: &Object) -> Vec<Issue> {
+    validate_record_with_nonfinite(kind, path, data, &HashMap::new())
 }
 
 /// `^<dir>/(<ID>)/<rest>` of a path: the ID.

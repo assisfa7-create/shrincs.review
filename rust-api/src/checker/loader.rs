@@ -47,7 +47,11 @@ impl<'a> Checkout<'a> {
         p.canonicalize().ok().filter(|real| self.real.as_ref().is_some_and(|root| real.starts_with(root)))
     }
     fn text(&self, p: &Path) -> Result<String, String> {
-        std::fs::read(p).map(|b| js::from_utf8(&b).into_owned()).map_err(|e| format!("{}: {e}", self.path(p)))
+        let real = p.canonicalize().map_err(|e| format!("{}: {e}", self.path(p)))?;
+        if !self.real.as_ref().is_some_and(|root| real.starts_with(root)) {
+            return Err(format!("{}: path escapes checkout root", self.path(p)));
+        }
+        std::fs::read(&real).map(|b| js::from_utf8(&b).into_owned()).map_err(|e| format!("{}: {e}", self.path(p)))
     }
     fn record(&self, p: &Path) -> Result<Arc<RecordFile>, String> {
         let path = self.path(p);
@@ -200,7 +204,7 @@ pub fn load_policy(root: &Path) -> Result<Policy, String> {
         out.insert(key.into(), parse_yaml(&c.text(&root.join("policy").join(format!("{file}.yaml")))?)?);
     }
     let strata = root.join("policy/strata.yaml");
-    out.insert("strata".into(), if strata.exists() { parse_yaml(&c.text(&strata)?)? } else { DEFAULT_STRATA_POLICY.clone() });
+    out.insert("strata".into(), if c.exists(&strata) { parse_yaml(&c.text(&strata)?)? } else { DEFAULT_STRATA_POLICY.clone() });
     let policy = Policy(out.into());
     // TypeScript compiles these when it uses them. Here some could take all memory (PORTING.md, differences kept).
     let one = |path: &[&str]| policy.str(path).map(str::to_owned).into_iter();

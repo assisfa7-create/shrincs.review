@@ -6,7 +6,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { HEX64, bunFromNpmTarball, litestreamFrom, loadPins, migrationSql, packageHost, rustApiFrom, type HostPins } from "../package/host.ts";
+import { HEX64, bunFromNpmTarball, litestreamFrom, loadPins, migrationSql, migrationsMarker, packageHost, rustApiFrom, type HostPins } from "../package/host.ts";
 import { createTarGz, readTar } from "../package/tar.ts";
 import { sha256Hex, sha512B64 } from "../package/util.ts";
 
@@ -80,10 +80,13 @@ describe("pins", () => {
   });
 });
 
-/** The first bytes of an ELF file for a machine (183 = aarch64, 62 = x86-64). */
-const elf = (machine: number, rest = "") => {
+/** The first bytes of an ELF64 LE executable/PIE file for a machine (183 = aarch64, 62 = x86-64). */
+const elf = (machine: number, rest = "", opts?: { eiClass?: number; eiData?: number; eType?: number }) => {
   const b = Buffer.alloc(20);
   b.write("\x7fELF", "latin1");
+  b[4] = opts?.eiClass ?? 2; // ELFCLASS64
+  b[5] = opts?.eiData ?? 1; // ELFDATA2LSB
+  b.writeUInt16LE(opts?.eType ?? 3, 16); // ET_DYN (PIE)
   b.writeUInt16LE(machine, 18);
   return Buffer.concat([b, Buffer.from(rest)]);
 };
@@ -91,9 +94,13 @@ const elf = (machine: number, rest = "") => {
 describe("the Rust API (ADR 5099)", () => {
   const src = (...p: string[]) => readFileSync(join(repoRoot, ...p), "utf8");
 
-  it("takes only an ELF binary for the machine of bin/bun", () => {
+  it("takes only an executable ELF binary matching bin/bun", () => {
     expect(rustApiFrom(elf(183, "rust"), elf(183)).equals(elf(183, "rust"))).toBe(true);
+    expect(rustApiFrom(elf(183, "rust", { eType: 2 }), elf(183)).equals(elf(183, "rust", { eType: 2 }))).toBe(true);
     expect(() => rustApiFrom(elf(62), elf(183))).toThrow(/REFUSING.*another machine/);
+    expect(() => rustApiFrom(elf(183, "", { eiClass: 1 }), elf(183))).toThrow(/REFUSING.*another machine/);
+    expect(() => rustApiFrom(elf(183, "", { eiData: 2 }), elf(183))).toThrow(/REFUSING.*another machine/);
+    expect(() => rustApiFrom(elf(183, "", { eType: 1 }), elf(183))).toThrow(/REFUSING.*not an executable ELF/);
     expect(() => rustApiFrom(Buffer.from("#!/bin/sh\n"), elf(183))).toThrow(/REFUSING.*not an ELF/);
   });
 
@@ -113,7 +120,8 @@ describe("the Rust API (ADR 5099)", () => {
     const bunTgz = join(tmp, "elf-bun.tgz"), litestream = join(tmp, "rust-ls.tgz"), rustApi = join(tmp, "shrincs-api"), tgz = createTarGz([{ name: "package/bin/bun", data: elf(183, "bun") }]);
     writeFileSync(bunTgz, tgz);
     writeFileSync(litestream, fakeLsTgz);
-    const rust = elf(183, migrationSql(src("rust-api", "src", "migrations.rs"), "rust").join("\n"));
+    const rustMigrations = migrationSql(src("rust-api", "src", "migrations.rs"), "rust");
+    const rust = elf(183, `${rustMigrations.join("\n")}\n${migrationsMarker(rustMigrations)}\n`);
     writeFileSync(rustApi, rust);
     const o = { repoRoot: repo, version: "t1", pins: pins({ bun: { integrity: `sha512-${sha512B64(tgz)}`, binary_sha256: sha256Hex(elf(183, "bun")) } }), bunTgz, litestream, log: () => {} };
     const files = (dir: string) => new Map(readTar(readFileSync(join(dir, "api-host-t1.tar.gz"))).map((f) => [f.name.replace("api-host-t1/", ""), f]));
@@ -132,8 +140,13 @@ describe("the Rust API (ADR 5099)", () => {
     const changed = [...both.keys()].filter((n) => !plain.get(n)?.data.equals(both.get(n)!.data));
     expect(changed.sort()).toEqual(["SHA256SUMS", "bin/shrincs-api", "host/rust/", "host/rust/shrincs-server.sh", "host/rust/start.sh", "release.json"]);
 
+    // A binary built with an extra newer migration (has all 1..N SQL strings, but wrong migrations digest).
+    const withExtra = elf(183, `${rustMigrations.join("\n")}\n${migrationsMarker([...rustMigrations, "CREATE TABLE extra (x INT);"])}\n`);
+    writeFileSync(rustApi, withExtra);
+    await expect(packageHost({ ...o, outDir: join(tmp, "refused-extra"), rustApi })).rejects.toThrow(/REFUSING.*migrations digest/);
+
     // A binary built before the last migration.
-    writeFileSync(rustApi, rust.subarray(0, -10));
+    writeFileSync(rustApi, elf(183, rustMigrations.slice(0, -1).join("\n")));
     await expect(packageHost({ ...o, outDir: join(tmp, "refused"), rustApi })).rejects.toThrow(/REFUSING.*lacks database migration/);
     const migrations = join(repo, "rust-api/src/migrations.rs");
     writeFileSync(migrations, readFileSync(migrations, "utf8").replace("CREATE TABLE meta", "CREATE TABLE meta2"));
@@ -168,7 +181,31 @@ describe("the Rust API (ADR 5099)", () => {
     expect(src("infra", "host", "systemd", "shrincs-api.service")).not.toMatch(/rust/i);
     // Elsewhere than on its own release the drop-in runs the same command as the unit.
     const stock = /^ExecStart=(.*)$/m.exec(src("infra", "host", "systemd", "shrincs-api.service"))![1]!;
-    expect(src("infra", "host", "rust", "shrincs-server.sh").replaceAll("$PREFIX", "/opt/shrincs")).toContain(`fi; exec ${stock}'`);
+    const scriptSrc = src("infra", "host", "rust", "shrincs-server.sh");
+    expect(scriptSrc.replaceAll("$PREFIX", "/opt/shrincs")).toContain(`fi; exec ${stock}'`);
+    expect(scriptSrc).toContain("# sha256: $sha");
+
+    // Verify the drop-in's ExecStart pins both release (-ef) and binary SHA-256: replacing bytes under the same version falls back to TypeScript.
+    const root = join(tmp, "dropin-pin");
+    const ver = "2026-12-16-abc";
+    const rel = join(root, "releases", ver);
+    mkdirSync(join(rel, "bin"), { recursive: true });
+    mkdirSync(join(rel, "host", "rust"), { recursive: true });
+    mkdirSync(join(rel, "app"), { recursive: true });
+    writeFileSync(join(rel, "bin", "shrincs-api"), "trialled-rust-v1", { mode: 0o755 });
+    writeFileSync(join(rel, "host", "rust", "start.sh"), "#!/bin/sh\necho started-rust\n", { mode: 0o755 });
+    writeFileSync(join(rel, "bin", "bun"), "#!/bin/sh\necho started-typescript\n", { mode: 0o755 });
+    writeFileSync(join(rel, "app", "server.js"), "");
+    symlinkSync(`releases/${ver}`, join(root, "current"));
+    const sha = sha256Hex(Buffer.from("trialled-rust-v1"));
+    const execLine = /^ExecStart=\/bin\/sh -c '(.*)'$/m.exec(scriptSrc)![1]!
+      .replaceAll("$PREFIX", root)
+      .replaceAll("$version", ver)
+      .replaceAll("$sha", sha);
+    expect(spawnSync("/bin/sh", ["-c", execLine], { encoding: "utf8" }).stdout.trim()).toBe("started-rust");
+    // Repackage under the same version name with different binary bytes: must fall back to TypeScript.
+    writeFileSync(join(rel, "bin", "shrincs-api"), "repackaged-rust-v2", { mode: 0o755 });
+    expect(spawnSync("/bin/sh", ["-c", execLine], { encoding: "utf8" }).stdout.trim()).toBe("started-typescript");
   });
 });
 

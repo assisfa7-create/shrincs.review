@@ -431,13 +431,21 @@ impl ContentSync {
             return out;
         }
         let mut s = self.state.lock();
+        self.schedule_locked(&mut s, sha);
+        out
+    }
+
+    fn schedule_locked(self: &Arc<Self>, s: &mut State, sha: Option<String>) {
+        if self.stop.stopped() {
+            return;
+        }
         if s.running.is_some() {
             s.queued = Some(sha);
         } else if s.timer.is_none() {
             let due = s.last_end.map(|end| end + self.opts.min_gap).filter(|due| *due > Instant::now());
             let Some(due) = due else {
-                drop(self.start(&mut s, sha));
-                return out;
+                drop(self.start(s, sha));
+                return;
             };
             let sync = self.clone();
             s.timer = Some(tokio::spawn(async move {
@@ -446,7 +454,6 @@ impl ContentSync {
                 drop(sync.sync(None)); // one latest-main lookup for all pushes inside the gap
             }).abort_handle());
         }
-        out
     }
 
     /// Stop before HTTP drains so late pushes cannot rearm the timer or publish content.
@@ -490,14 +497,13 @@ impl ContentSync {
             let failed = |sha: &Option<String>| SyncOutcome::Failed { sha: sha.clone(), error: CANCELLED.into() };
             let out = if this.stop.stopped() { failed(&sha) } else { this.attempt(&sha).await.unwrap_or_else(|Cancelled| failed(&sha)) };
             this.opts.fetcher.settle(out.status() != "failed");
-            let next = {
+            {
                 let mut s = this.state.lock();
                 s.running = None;
                 s.last_end = Some(Instant::now());
-                s.queued.take()
-            };
-            if let Some(next) = next {
-                this.trigger(next);
+                if let Some(next) = s.queued.take() {
+                    this.schedule_locked(&mut s, next);
+                }
             }
             out
         });

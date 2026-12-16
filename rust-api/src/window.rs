@@ -181,12 +181,12 @@ pub fn refill_window(ctx: &Ctx, request_id: &str, force: bool) -> Res<WindowResu
     let mut out = WindowResult::default();
     let (now, checked) = (ctx.now(), ctx.app.state.get(LastCheck::default));
     {
-        let last = &mut checked.0.lock().0;
+        let last = checked.0.lock().0;
         if !force && last.is_some_and(|last| now - last < pol.check_interval_seconds * 1000 && now >= last) {
             return Ok(out);
         }
-        *last = Some(now);
     }
+    ctx.db.about_to_write()?;
     out.ran = true;
     let audit = |op: &'static str, state: String, reason: &str, data: Value| append_audit(ctx, AuditInput {
         at: js::iso(now), actor: "system:window".into(), op, object: WINDOW_OBJECT.into(), new_state: Some(state), request_id: request_id.into(), reason: Some(reason.into()), data, ..Default::default()
@@ -198,13 +198,14 @@ pub fn refill_window(ctx: &Ctx, request_id: &str, force: bool) -> Res<WindowResu
                 audit(WINDOW_RELEASE, "off".into(), "window-off", json!({ "kinds": [], "released": out.released }))
             })?;
         }
+        checked.0.lock().0 = Some(now);
         return Ok(out);
     }
+    let key = Some(pol.kinds.join(","));
+    let release_kinds = checked.0.lock().1 != key;
     ctx.db.tx(|| {
         // A kind that left the window (a policy change, so once per process and configuration) gets its tasks back.
-        let key = Some(pol.kinds.join(","));
-        if checked.0.lock().1 != key {
-            checked.0.lock().1 = key;
+        if release_kinds {
             out.released = release_unlisted(ctx, &pol.kinds)? as i64;
             if out.released > 0 {
                 audit(WINDOW_RELEASE, "on".into(), "kinds-changed", json!({ "kinds": pol.kinds, "released": out.released }))?;
@@ -230,6 +231,12 @@ pub fn refill_window(ctx: &Ctx, request_id: &str, force: bool) -> Res<WindowResu
         }
         Ok(())
     })?;
+    // Commit in-memory `LastCheck` only after SQLite commits so a rolled-back transaction never strands removed-kind tasks.
+    let mut state = checked.0.lock();
+    state.0 = Some(now);
+    if release_kinds {
+        state.1 = key;
+    }
     Ok(out)
 }
 

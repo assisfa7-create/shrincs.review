@@ -64,12 +64,20 @@ pub struct AuditEntry {
 }
 
 impl AuditRow {
-    /// `entryHash`.
-    pub fn entry_hash(&self) -> String {
-        sha256(canonical(&json!({
+    /// Parses `data`: absent/empty is `Value::Null`; invalid JSON returns `None` rather than coercing to `Null`.
+    pub fn parsed_data(&self) -> Option<Value> {
+        match self.data.as_deref() {
+            None | Some("") => Some(Value::Null),
+            Some(raw) => js::parse(raw),
+        }
+    }
+    /// `entryHash`. Returns `None` if stored `data` is malformed JSON.
+    pub fn entry_hash(&self) -> Option<String> {
+        let data = self.parsed_data()?;
+        Some(sha256(canonical(&json!({
             "seq": self.seq, "at": self.at, "actor": self.actor, "op": self.op, "object": self.object, "prior_state": self.prior_state, "new_state": self.new_state,
-            "reason": self.reason, "request_id": self.request_id, "data": parse_json(self.data.as_deref()), "prev_hash": self.prev_hash,
-        })))
+            "reason": self.reason, "request_id": self.request_id, "data": data, "prev_hash": self.prev_hash,
+        }))))
     }
     /// The entry as the `replay_*` functions take it.
     pub fn entry(&self) -> AuditEntry {
@@ -99,7 +107,7 @@ pub fn append_audit(ctx: &Ctx, e: AuditInput) -> Res<AuditRow> {
         seq: seq + 1, at: e.at, actor: e.actor, op: e.op.to_owned(), object: e.object, prior_state: e.prior_state, new_state: e.new_state, reason: e.reason,
         request_id: e.request_id, data: e.data.is_object().then(|| js::stringify(&scrub(&e.data, 0))), prev_hash, hash: String::new(),
     };
-    row.hash = row.entry_hash();
+    row.hash = row.entry_hash().expect("scrubbed JSON is valid");
     ctx.db.run(
         "INSERT INTO audit (seq, at, actor, op, object, prior_state, new_state, reason, request_id, data, prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![row.seq, row.at, row.actor, row.op, row.object, row.prior_state, row.new_state, row.reason, row.request_id, row.data, row.prev_hash, row.hash],
@@ -107,12 +115,16 @@ pub fn append_audit(ctx: &Ctx, e: AuditInput) -> Res<AuditRow> {
     Ok(row)
 }
 
-#[derive(Default)]
 pub struct AuditQuery<'a> {
     pub after: i64,
     pub limit: i64,
     pub object: Option<&'a str>,
     pub op: Option<&'a str>,
+}
+impl Default for AuditQuery<'_> {
+    fn default() -> Self {
+        Self { after: 0, limit: 100, object: None, op: None }
+    }
 }
 
 /// Keep optional filters indexable. Returns `{ entries, next_after }`.
@@ -153,7 +165,7 @@ pub struct Chain {
 pub fn verify_chain(entries: &[AuditRow]) -> Chain {
     let (mut prev, mut expect) = (GENESIS, entries.first().map_or(1, |e| e.seq));
     for e in entries {
-        if e.seq != expect || e.prev_hash != prev || e.entry_hash() != e.hash {
+        if e.seq != expect || e.prev_hash != prev || e.entry_hash().as_deref() != Some(e.hash.as_str()) {
             return Chain { ok: false, bad_seq: Some(e.seq), head: prev.to_owned() };
         }
         (prev, expect) = (&e.hash, expect + 1);
@@ -165,4 +177,23 @@ pub fn verify_chain(entries: &[AuditRow]) -> Chain {
 pub fn verify_db_chain(db: &Db) -> Res<Value> {
     let c = verify_chain(&all_audit(db)?);
     Ok(json!({ "ok": c.ok, "bad_seq": c.bad_seq, "head": c.head }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_data_fails_verify_chain() {
+        let mut row = AuditRow {
+            seq: 1, at: "2026-12-16T00:00:00.000Z".into(), actor: "u1".into(), op: "test".into(), object: "obj".into(),
+            prior_state: None, new_state: None, reason: None, request_id: "r1".into(), data: None, prev_hash: GENESIS.into(), hash: String::new(),
+        };
+        row.hash = row.entry_hash().unwrap();
+        assert!(verify_chain(std::slice::from_ref(&row)).ok);
+        row.data = Some("{tampered".into());
+        let c = verify_chain(std::slice::from_ref(&row));
+        assert_eq!((c.ok, c.bad_seq), (false, Some(1)));
+        assert_eq!(AuditQuery::default().limit, 100);
+    }
 }

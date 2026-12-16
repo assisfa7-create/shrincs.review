@@ -1206,7 +1206,7 @@ pub fn build_lease_knowledge_context(ctx: &Ctx, atlas: Option<&KnowledgeAtlas>, 
     let snapshot = atlas.map(|a| json!({ "baseline": a.baseline, "built_at": input.built_at }));
     let example = |args: Value| format!(
         r#"curl -s -X POST {endpoint} -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"context_pack","arguments":{}}}}}'"#,
-        js::stringify(&args).replace('\'', r"'")
+        js::stringify(&args).replace('\'', r"\u0027")
     );
     let subject_id = subject.map(|s| s.split('#').next().unwrap_or("")).filter(|s| !s.is_empty());
     // Build from sources only. Removing peer reviews after ranking would still reveal their effects on other fields.

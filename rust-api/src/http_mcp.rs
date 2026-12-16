@@ -16,7 +16,7 @@ pub const ROUTES: &[Route] = &[
 ];
 
 /// A JSON-RPC error outside the SDK.
-fn rpc_error(status: u16, code: i64, message: &str, retry_after: Option<f64>) -> Reply {
+pub fn rpc_error(status: u16, code: i64, message: &str, retry_after: Option<f64>) -> Reply {
     let mut error = json!({ "code": code, "message": message });
     if let Some(s) = retry_after {
         error["data"] = json!({ "retry_after": js::num(s) });
@@ -29,7 +29,7 @@ fn rpc_error(status: u16, code: i64, message: &str, retry_after: Option<f64>) ->
 /// The shared public-read bucket and a dedicated per-address MCP bucket (policy/rates.yaml mcp_*), then the body.
 /// Schnitzel's authenticated bearer bypasses both per-IP buckets for swarm throughput.
 fn admit(ctx: &Ctx, c: &TaskRequest) -> Res<String> {
-    if !ctx.started_over && !is_schnitzel_bearer(ctx, c.header("authorization").as_deref())? {
+    if !ctx.started_over && !c.raw.pre_admitted && !is_schnitzel_bearer(ctx, c.header("authorization").as_deref())? {
         public_read(ctx, c)?;
         let per_min = ctx.policy.rate("mcp_calls_per_minute_per_address", 60.0);
         ctx.app.ip_limiter.lock().take(&format!("mcp:{}", addr_key(ctx, c)), ctx.policy.rate("mcp_burst", 20.0), per_min / 60_000.0, ctx.now(), "mcp-calls-per-address")?;

@@ -7,6 +7,7 @@ pub const PUBLIC_BODY_LIMIT: usize = 64 * 1024;
 pub const INTERNAL_BODY_LIMIT: usize = 512 * 1024;
 
 /// A request as it arrives.
+#[derive(Default)]
 pub struct RawRequest {
     pub method: String,
     /// The path as sent, still percent-encoded, and the query without its "?".
@@ -16,6 +17,14 @@ pub struct RawRequest {
     pub headers: Vec<(String, String)>,
     /// The server may stop reading after INTERNAL_BODY_LIMIT + 1 bytes: every limit is at or below that.
     pub body: Vec<u8>,
+    /// True when the HTTP server already enforced this route's unauthenticated IP rate limit before body read / permit wait.
+    pub pre_admitted: bool,
+}
+
+/// Joins repeated headers as Fetch `Headers.get` does.
+pub fn header_joined(headers: &[(String, String)], name: &str) -> Option<String> {
+    let all: Vec<&str> = headers.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect();
+    (!all.is_empty()).then(|| all.join(if name == "cookie" { "; " } else { ", " }))
 }
 
 /// Request metadata shared by the rate limiter, cache and authenticated handlers.
@@ -32,8 +41,7 @@ pub struct TaskRequest {
 impl TaskRequest {
     /// `c.headers[name]`; repeated headers are joined as `Headers.get` does.
     pub fn header(&self, name: &str) -> Option<String> {
-        let all: Vec<&str> = self.raw.headers.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect();
-        (!all.is_empty()).then(|| all.join(if name == "cookie" { "; " } else { ", " }))
+        header_joined(&self.raw.headers, name)
     }
     /// `c.query.get(name)`: the first value.
     pub fn query(&self, name: &str) -> Option<&str> {
@@ -95,12 +103,25 @@ pub fn error_response(e: &ApiError) -> Reply {
     match e.retry_after { Some(s) => r.header("retry-after", js::number_text(s)), None => r }
 }
 
-/// What the client sees of a failure. An unexpected one is logged without its request: the text can hold stored data.
+/// Fixed, identifier-only classification for unexpected errors so stderr never logs stored data or request/response text.
+fn safe_error_tag(text: &str) -> &'static str {
+    if text.starts_with("sqlite") || text.contains("SQLITE_") || text.contains("database") {
+        "sqlite"
+    } else if text.starts_with("export:") || text.starts_with("gzip:") {
+        "io"
+    } else if text.contains("decode") || text.contains("JSON") {
+        "decode"
+    } else {
+        "internal"
+    }
+}
+
+/// What the client sees of a failure. An unexpected one is logged without its request or raw message text: those can hold stored data.
 pub fn failure(e: Error, c: &TaskRequest) -> Reply {
     match e {
         Error::Api(e) => error_response(&e),
         Error::Internal(text) => {
-            eprintln!("http.unexpected_failure {} {} {text}", c.request_id, c.raw.method);
+            eprintln!("http.unexpected_failure {} {} {}", c.request_id, c.raw.method, safe_error_tag(&text));
             error_response(&internal())
         }
         Error::NotPorted(what) => Reply::new(501, "application/json", js::stringify(&serde_json::json!({ "error": "not-ported", "reason": what }))).header("x-not-ported", what),
@@ -134,7 +155,7 @@ pub fn attempt<T>(r: Res<T>) -> Res<T> {
     r.map_err(|e| match e {
         Error::Internal(text) => {
             if !(TRYING.get() && text.contains("attempt to write a readonly database")) {
-                eprintln!("http.unexpected_failure {text}");
+                eprintln!("http.unexpected_failure {}", safe_error_tag(&text));
             }
             internal().into()
         }

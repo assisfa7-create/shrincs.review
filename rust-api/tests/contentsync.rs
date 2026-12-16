@@ -641,3 +641,27 @@ fn boot_uses_synced_content_only_when_it_is_newer() {
     fs::remove_dir(state.join(B)).unwrap();
     assert_eq!(write(release("2026-12-14T15:24:00Z"), synced), "release");
 }
+
+/// With min_gap = 0, handing off queued work when a run finishes happens atomically under the state lock so a newer
+/// non-ancestral commit does not get overwritten out of order.
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_handoff_is_atomic_with_zero_gap() {
+    let s = setup();
+    let d = "dddddddddddddddddddddddddddddddddddddddd";
+    s.f.head(B, DATE);
+    s.f.tar(B, tarball(Some("TASK-000102"), B));
+    s.f.tar(C, tarball(Some("TASK-000103"), C));
+    s.f.tar(d, tarball(Some("TASK-000104"), d));
+    // Force-push history: D does NOT contain C.
+    *s.f.contained.lock().unwrap() = Some(vec![]);
+    let hold_b = Stub::hold(&s.f.hold_tar);
+    let run_b = s.sync.sync(Some(B.into()));
+    wait(|| s.f.calls.lock().unwrap().iter().any(|c| c == &format!("tarball {B}"))).await;
+    // Queue C behind B, then replace with newer D while B runs.
+    let _ = s.sync.trigger(Some(C.into()));
+    let _ = s.sync.trigger(Some(d.into()));
+    hold_b.notify_one();
+    assert_eq!(run_b.await.status(), "imported");
+    wait(|| s.sync.current_sha().as_deref() == Some(d)).await;
+    assert_eq!(s.sync.current_sha().as_deref(), Some(d));
+}

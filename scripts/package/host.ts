@@ -67,16 +67,25 @@ async function download(url: string, cacheDir: string): Promise<Buffer> {
   return buf;
 }
 
-/** ELF e_machine (183 = aarch64), or null when the bytes are not an ELF file. */
-function elfMachine(b: Buffer): number | null {
-  return b.length >= 20 && b[0] === 0x7f && b.subarray(1, 4).toString("latin1") === "ELF" ? b.readUInt16LE(18) : null;
+/** ELF header tuple `(class, data, type, machine)`, or null when the bytes are not an ELF file. */
+function elfHeader(b: Buffer): { eiClass: number; eiData: number; eType: number; eMachine: number } | null {
+  if (b.length < 20 || b[0] !== 0x7f || b.subarray(1, 4).toString("latin1") !== "ELF") return null;
+  const eiClass = b[4]!, eiData = b[5]!;
+  const u16 = (off: number) => (eiData === 2 ? b.readUInt16BE(off) : b.readUInt16LE(off));
+  return { eiClass, eiData, eType: u16(16), eMachine: u16(18) };
 }
 
-/** The Rust API binary, refused when it is no program for the machine the release's Bun is for. */
+/** The Rust API binary, refused when it is not an executable/PIE ELF binary for the same target as bin/bun. */
 export function rustApiFrom(file: Buffer, bun: Buffer): Buffer {
-  const machine = elfMachine(file);
-  if (machine === null) throw new Error("REFUSING: --rust-api is not an ELF binary");
-  if (machine !== elfMachine(bun)) throw new Error(`REFUSING: --rust-api is for another machine than bin/bun (ELF machine ${machine}, want ${elfMachine(bun)})`);
+  const hdr = elfHeader(file);
+  if (hdr === null) throw new Error("REFUSING: --rust-api is not an ELF binary");
+  const bunHdr = elfHeader(bun);
+  if (bunHdr === null || hdr.eiClass !== bunHdr.eiClass || hdr.eiData !== bunHdr.eiData || hdr.eMachine !== bunHdr.eMachine) {
+    throw new Error(`REFUSING: --rust-api is for another machine than bin/bun (ELF machine ${hdr.eMachine}, want ${bunHdr?.eMachine ?? null})`);
+  }
+  if (hdr.eType !== 2 && hdr.eType !== 3) {
+    throw new Error(`REFUSING: --rust-api is not an executable ELF binary (e_type ${hdr.eType}, want ET_EXEC=2 or ET_DYN=3)`);
+  }
   return file;
 }
 
@@ -88,6 +97,11 @@ export function migrationSql(source: string, language: "ts" | "rust"): string[] 
   return [...list.matchAll(language === "ts" ? /^ {2}`([^`]*)`,/gm : /^ {2}r#"([\s\S]*?)"#,/gm)].map((m) => m[1] as string);
 }
 
+/** Expected migrations-digest marker embedded into `shrincs-api` by `rust-api/build.rs`. */
+export function migrationsMarker(migrations: string[]): string {
+  return `SHRINCS_MIGRATIONS_SHA256=${sha256Hex(Buffer.from(migrations.join("\0")))}`;
+}
+
 /** Both servers use one database: a schema that only one of them knows would break the way back. */
 function requireSameMigrations(repoRoot: string, binary: Buffer): void {
   const ts = migrationSql(readFileSync(join(repoRoot, "api", "src", "db.ts"), "utf8"), "ts");
@@ -97,6 +111,10 @@ function requireSameMigrations(repoRoot: string, binary: Buffer): void {
   }
   const missing = rust.findIndex((sql) => !binary.includes(sql));
   if (missing >= 0) throw new Error(`REFUSING: --rust-api lacks database migration ${missing + 1} of this checkout. Build it again.`);
+  const marker = migrationsMarker(rust);
+  if (!binary.includes(marker)) {
+    throw new Error(`REFUSING: --rust-api database migrations digest does not match this checkout (missing or extra migrations). Build it again.`);
+  }
 }
 
 function walkFiles(dir: string, prefix = ""): string[] {

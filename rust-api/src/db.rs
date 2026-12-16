@@ -422,6 +422,7 @@ pub fn open_reader(path: &Path) -> Res<Shared> {
 }
 
 pub fn migrate(db: &Db) -> Res {
+    std::hint::black_box(crate::migrations::MIGRATIONS_MARKER);
     db.batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")?;
     let version = match db.get::<i64>("SELECT version FROM schema_version", [])? {
         Some(v) => v,

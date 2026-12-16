@@ -31,12 +31,28 @@ fn required(env: &Env, name: &str) -> Result<String, String> {
     env.get(name).filter(|v| !v.is_empty()).cloned().ok_or(format!("missing required environment variable {name}"))
 }
 
+/// Reads a file only when its canonical target stays inside `root` (contributor content must not escape via symlinks).
+fn read_contained(root: &Path, rel: &str) -> Result<Option<Vec<u8>>, std::io::Error> {
+    let target = root.join(rel);
+    match std::fs::symlink_metadata(&target) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    let real_root = root.canonicalize()?;
+    let real_target = target.canonicalize()?;
+    if !real_target.starts_with(&real_root) {
+        return Err(std::io::Error::new(ErrorKind::PermissionDenied, "path escapes checkout root"));
+    }
+    std::fs::read(&real_target).map(Some)
+}
+
 /// The signing keys of protocol/signing-keys.json; none when the file does not exist. `parse_keyring` drops malformed entries, so a
 /// shorter list is an invalid file.
 fn read_keyring(root: &Path) -> Result<Vec<MinisignKey>, String> {
-    let text = match std::fs::read(root.join("protocol/signing-keys.json")) {
-        Ok(b) => js::from_utf8(&b).into_owned(),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+    let text = match read_contained(root, "protocol/signing-keys.json") {
+        Ok(Some(b)) => js::from_utf8(&b).into_owned(),
+        Ok(None) => return Ok(vec![]),
         Err(_) => return Err("cannot read protocol/signing-keys.json".into()),
     };
     let keys = parse_keyring(&text);
@@ -56,7 +72,7 @@ impl ProjectReader {
         ProjectReader(PROJECT.map(|(name, _)| env.get(name).cloned()))
     }
     fn read(&self, root: &Path) -> Result<ApiConfig, String> {
-        let text = std::fs::read(root.join("config/project.json")).map_err(|_| "cannot read config/project.json")?;
+        let text = read_contained(root, "config/project.json").ok().flatten().ok_or("cannot read config/project.json")?;
         let Some(Value::Object(file)) = js::parse(&js::from_utf8(&text)) else { return Err("invalid config/project.json".into()) };
         let invalid = |key: &str| format!("invalid config/project.json: {key}");
         // `overrides[key] ?? file[key]`
@@ -157,6 +173,14 @@ fn outside(env: &Env) -> Result<Outside, String> {
     let broker = env.get("BROKER_REPORTER_FUNCTION_NAME").filter(|b| !b.is_empty()).cloned();
     if broker.is_some() && (lambda.is_none() || github_api.is_none()) {
         return Err("BROKER_REPORTER_FUNCTION_NAME needs LAMBDA_BASE and GITHUB_API_BASE".into());
+    }
+    for name in ["HTTPS_PROXY", "https_proxy"] {
+        if let Some(raw) = env.get(name).filter(|v| !v.is_empty()) {
+            let valid = url::Url::parse(raw).ok().is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+            if !valid {
+                return Err(format!("invalid environment variable {name}"));
+            }
+        }
     }
     Ok(Outside {
         github_api, github_downloads: base("GITHUB_DOWNLOAD_BASE", false)?, sign_in, lambda, broker, read_token: env.get("GITHUB_APP_READ_TOKEN").filter(|t| !t.is_empty()).cloned(),

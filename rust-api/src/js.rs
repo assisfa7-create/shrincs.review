@@ -826,7 +826,11 @@ pub fn parse_date(s: &str) -> Option<Ms> {
             if at + 5 + colon != b.len() {
                 return None;
             }
-            let off = n(at + 1, at + 3)? * HOUR + n(at + 3 + colon, at + 5 + colon)? * MIN;
+            let (oh, om) = (n(at + 1, at + 3)?, n(at + 3 + colon, at + 5 + colon)?);
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let off = oh * HOUR + om * MIN;
             if *sign == b'+' { off } else { -off }
         }
         _ => return None,
@@ -1061,6 +1065,11 @@ mod tests {
         assert_eq!((slice("a😀b", 1, 3), slice("é😀", 0, 1), slice("é", 1, 1), slice("é", 2, 9)), ("😀".into(), "é".into(), "".into(), "".into()));
         assert_eq!(trim("\u{feff} a\u{85}"), "a\u{85}");
         assert_eq!(decode_uri("%41%2F%E0%A4%85").as_deref(), Some("A%2Fअ"));
+        assert!(parse_date("2026-12-16T00:00:00+23:59").is_some());
+        assert!(parse_date("2026-12-16T00:00:00-23:59").is_some());
+        for bad in ["2026-12-16T00:00:00+24:00", "2026-12-16T00:00:00+02:60", "2026-12-16T00:00:00-24:00", "2026-12-16T00:00:00-00:60"] {
+            assert_eq!(parse_date(bad), None, "{bad}");
+        }
         assert!(decode_uri("%E0%A4%A").is_none() && decode_uri("%FF").is_none());
         assert_eq!(search_params("a=1&a=%zz+b&&c"), [("a", "1"), ("a", "%zz b"), ("c", "")].map(|(k, v)| (k.to_owned(), v.to_owned())));
     }

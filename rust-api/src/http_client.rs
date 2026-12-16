@@ -20,6 +20,14 @@ fn is_loopback(u: &Url) -> bool {
     u.host_str().and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok()).is_some_and(|ip| ip.is_loopback())
 }
 
+/// Link-local / EC2 IMDS addresses (169.254.0.0/16, fd00:ec2::254) must never be sent through an egress proxy.
+fn is_link_local_imds(u: &Url) -> bool {
+    u.host_str().and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok()).is_some_and(|ip| match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) || (v6.segments()[0] & 0xffc0) == 0xfe80,
+    })
+}
+
 impl Base {
     /// `name` is the environment variable, for the error. `plain`: http is allowed outside 127.0.0.1 too (the metadata service).
     pub fn parse(name: &str, value: &str, allow_real: bool, plain: bool) -> Result<Base, String> {
@@ -53,9 +61,12 @@ impl Base {
 }
 
 /// Proxy for `url` from HTTPS_PROXY / https_proxy, unless NO_PROXY / no_proxy matches the host (exact, `.suffix` or `suffix`
-/// domain match, `*` for all). The API host has no direct egress (ADR 0034): every outbound call must name the proxy. None is a
-/// direct connection.
+/// domain match, `*` for all). Only applies to `https` URLs (never plain HTTP / IMDS). The API host has no direct egress
+/// (ADR 0034): every outbound HTTPS call must name the proxy. None is a direct connection.
 pub fn proxy_for(url: &Url, env: &HashMap<String, String>) -> Option<String> {
+    if url.scheme() != "https" || is_loopback(url) || is_link_local_imds(url) {
+        return None;
+    }
     let set = |names: [&str; 2]| names.iter().find_map(|n| env.get(*n).filter(|v| !v.is_empty())).cloned();
     let proxy = set(["HTTPS_PROXY", "https_proxy"])?;
     let host = url.host_str()?.to_lowercase();
@@ -157,7 +168,7 @@ impl Http {
             }
             if redirects.iter().any(|b| b.same_origin(a.url())) { a.follow() } else { a.error("redirect to a host that is not configured") }
         });
-        let proxy = reqwest::Proxy::custom(move |u| if is_loopback(u) { None } else { proxy_for(u, &proxy_env) });
+        let proxy = reqwest::Proxy::custom(move |u| if is_loopback(u) || is_link_local_imds(u) { None } else { proxy_for(u, &proxy_env) });
         reqwest::Client::builder().no_proxy().proxy(proxy).redirect(follow).user_agent("shrincs-review-api").pool_idle_timeout(Duration::from_secs(30)).build()
             .map(Http).map_err(|_| "cannot create the HTTP client".into())
     }
@@ -227,5 +238,9 @@ mod tests {
         for no in ["s3.amazonaws.com,localhost", "east-1.amazonaws.co"] {
             assert_eq!(get(&[("HTTPS_PROXY", p), ("NO_PROXY", no)]).as_deref(), Some(p), "{no}");
         }
+        // IMDSv2 / link-local plain HTTP never uses HTTPS_PROXY, even with empty NO_PROXY.
+        let imds = Url::parse("http://169.254.169.254/latest/api/token").unwrap();
+        let env: HashMap<String, String> = [("HTTPS_PROXY".into(), p.into())].into_iter().collect();
+        assert_eq!(proxy_for(&imds, &env), None);
     }
 }

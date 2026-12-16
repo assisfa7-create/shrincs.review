@@ -61,13 +61,15 @@ for (let i = 0; i / per < secs; i++) {
   let k = rnd(total), m = 0; while (k >= mix[m]![0]) k -= mix[m++]![0]; open.push(mix[m]![1](due));
 }
 await Promise.all(open); clearInterval(timer); sample();
-const q = (v: number[], p: number) => v[Math.min(v.length - 1, Math.floor(v.length * p))]!, f = (n: number) => n.toFixed(n < 10 ? 2 : 0).padStart(8);
+const q = (v: number[], p: number) => (v.length === 0 ? NaN : v[Math.min(v.length - 1, Math.floor(v.length * p))]!), f = (n: number) => (Number.isFinite(n) ? n.toFixed(n < 10 ? 2 : 0) : "n/a").padStart(8);
 console.log(`scale ${scale}: ${per.toFixed(1)} starts/s for ${secs} s${syncAt > 0 ? `, new content at ${syncAt} s` : ""}`);
-console.log("                      count   p50 ms   p95 ms   p99 ms   max ms  not 200");
+console.log("                         ok     fail   p50 ms   p95 ms   p99 ms   max ms  failures (percentiles are 200-only)");
 for (const n of [...new Set(hits.map((h) => h.name))].sort().concat("ALL")) {
-  const h = hits.filter((x) => n === "ALL" || x.name === n), v = h.map((x) => x.ms).sort((a, b) => a - b), bad: Record<string, number> = {};
+  const h = hits.filter((x) => n === "ALL" || x.name === n);
+  const ok = h.filter((x) => x.status === 200), fail = h.length - ok.length;
+  const v = ok.map((x) => x.ms).sort((a, b) => a - b), bad: Record<string, number> = {};
   for (const x of h) if (x.status !== 200) bad[`${x.status} ${x.code}`] = (bad[`${x.status} ${x.code}`] ?? 0) + 1;
-  console.log(`${n.padEnd(17)} ${String(h.length).padStart(9)} ${f(q(v, 0.5))} ${f(q(v, 0.95))} ${f(q(v, 0.99))} ${f(v[v.length - 1]!)}  ${n === "ALL" ? h.filter((x) => x.status !== 200).length : Object.entries(bad).map(([a, b]) => `${a}: ${b}`).join(", ")}`);
+  console.log(`${n.padEnd(17)} ${String(ok.length).padStart(9)} ${String(fail).padStart(8)} ${f(q(v, 0.5))} ${f(q(v, 0.95))} ${f(q(v, 0.99))} ${f(v.length ? v[v.length - 1]! : NaN)}  ${n === "ALL" ? fail : Object.entries(bad).map(([a, b]) => `${a}: ${b}`).join(", ")}`);
 }
 const a = mem[0]!, z = mem[mem.length - 1]!; console.log(`cpu ${((z.cpu - a.cpu) / ((z.at - a.at) / 1000) * 100).toFixed(0)}% of one core, memory start ${(a.rss / 2 ** 30).toFixed(2)} GB, peak ${(Math.max(...mem.map((m) => m.rss)) / 2 ** 30).toFixed(2)} GB, end ${(z.rss / 2 ** 30).toFixed(2)} GB`);
 writeFileSync(out!, JSON.stringify({ hits, mem }));

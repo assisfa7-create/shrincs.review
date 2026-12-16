@@ -795,6 +795,7 @@ fn request(app: &Arc<App>, tables: &Tables, player: &Player, req: &Request) -> R
     let (path, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
     let raw = RawRequest {
         method: req.method.clone(), path: path.to_owned(), query: query.to_owned(), headers: req.headers.clone(), body: req.body.as_ref().map(Body::bytes).unwrap_or_default(),
+        ..Default::default()
     };
     let matched = app.route(&raw.method, path);
     let lane = lane(app, &matched, &raw);
@@ -857,8 +858,9 @@ fn run_trace(text: &str, o: &Options) -> Vec<Done> {
         };
         // The trace does not say that an app has read workers, but their snapshots have a header of their own.
         if app.snapshots.get().is_none() && text.contains(r#"["vary","Accept-Encoding"]"#) {
-            let open = |query_only: &'static str| { let db = tables.db.clone(); Box::new(move || { let db = Db::hold(&db); db.batch(&format!("PRAGMA query_only = {query_only}")).unwrap(); db }) };
-            let _ = app.snapshots.set(SnapshotService::new(open("ON"), open("OFF")));
+            let open = |query_only: &'static str| { let db = tables.db.clone(); move || { let db = Db::hold(&db); db.batch(&format!("PRAGMA query_only = {query_only}")).unwrap(); db } };
+            let writer = open("OFF");
+            let _ = app.snapshots.set(SnapshotService::new(Box::new(open("ON")), Box::new(move || Some(writer()))));
         }
         {
             let mut c = app.content.write();

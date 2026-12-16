@@ -107,7 +107,7 @@ fn callback(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     let state = c.query("state").unwrap_or("");
     let key = format!("oauth-state:{}", sha256(state));
     let stored = ctx.db.get_meta(&key)?.map(|v| parse_stored_oauth_state(&v));
-    let known = !state.is_empty() && auth::cookie(c.header("cookie").as_deref(), "__Host-shrincs_oauth").as_deref() == Some(state);
+    let known = !state.is_empty() && auth::cookie(c.header("cookie").as_deref(), "__Host-shrincs_oauth").is_some_and(|cookie| crate::util::safe_equal(&cookie, state));
     // An unreadable date is NaN in TypeScript: never too old.
     let Some((_, return_to)) = stored.filter(|(at, _)| known && js::parse_date(at).is_none_or(|at| ctx.now() - at <= 10 * MIN)) else {
         return fail(Category::Unauthenticated, "oauth-state-invalid");

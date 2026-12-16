@@ -144,7 +144,7 @@ fn begin(ctx: &Ctx, matched: Option<Matched>, raw: RawRequest) -> (TaskRequest, 
     let mut c = TaskRequest { raw, path, query, request_id: format!("req_{}", ctx.random_token(9)), params: vec![] };
     let route = (|| {
         // Apply the internal rate limit before any body read, even on a route miss.
-        if c.path == "/internal" || c.path.starts_with("/internal/") {
+        if !c.raw.pre_admitted && (c.path == "/internal" || c.path.starts_with("/internal/")) {
             unauth_call(ctx, &c, "internal")?;
         }
         let Some(m) = matched else { return Err(not_found("route")) };
@@ -181,9 +181,13 @@ fn finish(c: &TaskRequest, out: Res<Reply>) -> Reply {
 pub fn lane(app: &App, m: &Option<Matched>, raw: &RawRequest) -> Lane {
     let Some(m) = m else { return Lane::Read };
     let has = |name: &str| raw.headers.iter().any(|(k, _)| k == name);
-    // What a read worker answers in TypeScript. With a token, standing may write an audit entry.
-    if m.route.path == "/api/v1/mcp" && crate::mcp::tools::is_worker_call(&raw.body) {
-        return if has("authorization") { Lane::Try } else { Lane::Read };
+    // Only `ask_question` and `report_bug` write to SQLite, and both require a bearer token.
+    // Anonymous MCP calls never write; authenticated read tools fall back to the writer only if standing writes an audit.
+    if m.route.path == "/api/v1/mcp" {
+        if !has("authorization") {
+            return Lane::Read;
+        }
+        return if crate::mcp::tools::is_write_mcp_call(&raw.body) { Lane::Write } else { Lane::Try };
     }
     match m.route.lane {
         // Built beside the requests, the snapshot takes its own connections.
@@ -192,6 +196,34 @@ pub fn lane(app: &App, m: &Option<Matched>, raw: &RawRequest) -> Lane {
         Lane::Caller => Lane::Read,
         lane => lane,
     }
+}
+
+pub fn is_snapshot_route(m: &Option<Matched>) -> bool {
+    m.as_ref().is_some_and(|m| m.route.path == SNAPSHOT_PATH)
+}
+
+/// Whether this route requires a session credential (Bearer or `__Host-shrincs_session`) before reading its body.
+pub fn requires_session_before_body(m: &Option<Matched>) -> bool {
+    let Some(m) = m else { return false };
+    matches!(m.route.kind, Kind::Mutation(..)) || m.route.path.starts_with("/api/v1/missions/graveyard/")
+}
+
+/// Returns the cache key if this request uses the 15 s response cache (excluding `/api/v1/snapshot`, `include_grace=1`, and single-lease detail).
+pub fn coalesced_cache_key(m: &Option<Matched>, raw: &RawRequest) -> Option<String> {
+    let m = m.as_ref()?;
+    if !matches!(m.route.kind, Kind::Cached(_)) || m.route.path == SNAPSHOT_PATH {
+        return None;
+    }
+    let path = http::request_path(&raw.path);
+    if http::is_lease_detail_path(&path) {
+        return None;
+    }
+    let query = js::search_params(&raw.query);
+    if path == "/api/v1/leases" && query.iter().find(|(k, _)| k == "include_grace").map(|(_, v)| v.as_str()) == Some("1") {
+        return None;
+    }
+    let c = TaskRequest { raw: RawRequest::default(), path, query, request_id: String::new(), params: vec![] };
+    Some(cache_key(&c))
 }
 const SNAPSHOT_PATH: &str = "/api/v1/snapshot";
 
@@ -220,11 +252,14 @@ fn normalize_addr(raw: &str) -> String {
 
 /// Keyed hash of the caller's address (REQ-1318). Key on the LAST X-Forwarded-For hop: CloudFront appends the real viewer
 /// address to it, and every earlier hop is viewer-controlled.
-pub fn addr_key_of(ctx: &Ctx, forwarded_for: Option<&str>) -> String {
+pub fn addr_key_app(app: &App, forwarded_for: Option<&str>) -> String {
     let last = forwarded_for.unwrap_or("").split(',').map(js::trim).rfind(|s| !s.is_empty()).unwrap_or("unknown").to_owned();
-    let mut h = hmac_hex(&ctx.secrets.address_hash_key, normalize_addr(&last));
+    let mut h = hmac_hex(&app.secrets.read().address_hash_key, normalize_addr(&last));
     h.truncate(32);
     h
+}
+pub fn addr_key_of(ctx: &Ctx, forwarded_for: Option<&str>) -> String {
+    addr_key_app(&ctx.app, forwarded_for)
 }
 pub fn addr_key(ctx: &Ctx, c: &TaskRequest) -> String {
     addr_key_of(ctx, c.header("x-forwarded-for").as_deref())
@@ -273,7 +308,7 @@ pub fn is_schnitzel_bearer(ctx: &Ctx, authorization: Option<&str>) -> Res<bool> 
 }
 
 pub fn public_read(ctx: &Ctx, c: &TaskRequest) -> Res {
-    if ctx.started_over {
+    if ctx.started_over || c.raw.pre_admitted {
         return Ok(());
     }
     if is_schnitzel_bearer(ctx, c.header("authorization").as_deref())? {
@@ -283,11 +318,43 @@ pub fn public_read(ctx: &Ctx, c: &TaskRequest) -> Res {
     ctx.app.ip_limiter.lock().take(&format!("read:{}", addr_key(ctx, c)), burst, per_min / 60_000.0, ctx.now(), "public-reads")
 }
 
+/// Unauthenticated public read limit without needing a DB connection (for anonymous requests).
+pub fn public_read_app(app: &App, forwarded_for: Option<&str>) -> Res {
+    let policy = app.content.read().policy.clone();
+    let (burst, per_min) = (policy.rate("public_burst", 30.0), policy.rate("public_reads_per_minute", 120.0));
+    app.ip_limiter.lock().take(&format!("read:{}", addr_key_app(app, forwarded_for)), burst, per_min / 60_000.0, app.host.now(), "public-reads")
+}
+
+/// Unauthenticated MCP admission (`public_read` + per-address `mcp` bucket) without needing a DB connection.
+pub fn mcp_anon_admit_app(app: &App, forwarded_for: Option<&str>) -> Res {
+    public_read_app(app, forwarded_for)?;
+    let policy = app.content.read().policy.clone();
+    let per_min = policy.rate("mcp_calls_per_minute_per_address", 60.0);
+    app.ip_limiter.lock().take(&format!("mcp:{}", addr_key_app(app, forwarded_for)), policy.rate("mcp_burst", 20.0), per_min / 60_000.0, app.host.now(), "mcp-calls-per-address")
+}
+
 /// Unauthenticated routes outside `public_read` (OAuth start, HMAC-gated internal calls): per-address bucket.
 pub fn unauth_call(ctx: &Ctx, c: &TaskRequest, kind: &str) -> Res {
     let per_min = ctx.policy.rate(&format!("{kind}_per_minute_per_address"), 60.0);
     let reason = format!("{}-per-address", kind.replace('_', "-"));
     ctx.app.ip_limiter.lock().take(&format!("{kind}:{}", addr_key(ctx, c)), per_min, per_min / 60_000.0, ctx.now(), &reason)
+}
+
+/// Same per-address bucket without needing a DB connection (checked before reading request bodies).
+pub fn unauth_call_app(app: &App, forwarded_for: Option<&str>, kind: &str) -> Res {
+    let policy = app.content.read().policy.clone();
+    let per_min = policy.rate(&format!("{kind}_per_minute_per_address"), 60.0);
+    let reason = format!("{}-per-address", kind.replace('_', "-"));
+    app.ip_limiter.lock().take(&format!("{kind}:{}", addr_key_app(app, forwarded_for)), per_min, per_min / 60_000.0, app.host.now(), &reason)
+}
+
+/// Serves a fresh cached response directly without acquiring a SQLite connection.
+pub fn cached_hit_app(app: &App, key: &str) -> Option<Reply> {
+    app.cache.lock().get(key, app.host.now()).map(|(status, body, remaining)| {
+        share_large_body(Reply {
+            status, headers: vec![("content-type".into(), "application/json".into()), ("cache-control".into(), format!("public, max-age={}", remaining.div_euclid(1000)))], body, encoded: false,
+        })
+    })
 }
 
 // ---- the 15 s cache of public reads (REQ-604) ------------------------------------------------------------------------
@@ -361,6 +428,9 @@ impl SnapshotCache {
         let stale: Vec<String> = self.entries.iter().filter(|(_, e)| now - e.at >= CACHE_MS).map(|(k, _)| k.clone()).collect();
         stale.iter().for_each(|k| drop(self.remove(k)));
     }
+    pub fn is_fresh(&self, key: &str, now: i64) -> bool {
+        self.entries.get(key).is_some_and(|e| CACHE_MS - (now - e.at) > 0)
+    }
     /// The stored reply and how long it stays fresh.
     fn get(&mut self, key: &str, now: i64) -> Option<(u16, Arc<[u8]>, i64)> {
         if !self.entries.is_empty() && self.pruned_at.is_none_or(|at| (now - at).abs() >= 1_000) {
@@ -391,23 +461,33 @@ impl SnapshotCache {
     }
 }
 
-/// The answers that are being made, by key.
+/// The answers that are being made, by key. An explicit `users` counter ensures deterministic removal without `Arc::strong_count` races.
+struct FlightEntry {
+    lock: Arc<Mutex<()>>,
+    users: usize,
+}
 #[derive(Default)]
-struct Flights(Mutex<HashMap<String, Arc<Mutex<()>>>>);
+struct Flights(Mutex<HashMap<String, FlightEntry>>);
 
-struct Landing<'a> {
+struct FlightUser<'a> {
     flights: &'a Flights,
     key: &'a str,
-    _turn: ArcMutexGuard<RawMutex, ()>,
 }
-impl Drop for Landing<'_> {
+impl Drop for FlightUser<'_> {
     fn drop(&mut self) {
-        // The table, this request and its turn hold one each, and so does whoever waits. The last one takes the entry away.
         let mut all = self.flights.0.lock();
-        if all.get(self.key).is_some_and(|f| Arc::strong_count(f) <= 3) {
-            all.remove(self.key);
+        if let Some(e) = all.get_mut(self.key) {
+            e.users -= 1;
+            if e.users == 0 {
+                all.remove(self.key);
+            }
         }
     }
+}
+
+struct Landing<'a> {
+    _turn: ArcMutexGuard<RawMutex, ()>,
+    _user: FlightUser<'a>,
 }
 
 const SHARED_BODY_MIN_BYTES: usize = 1 << 20;
@@ -447,21 +527,30 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
     // `inFlightSnapshots`: one request makes the answer and the others wait for it, without the database. Each answer would take
     // the time and memory of the first again, and the largest has more than 100 MB.
     let flights = ctx.app.state.get(Flights::default);
-    let flight = flights.0.lock().entry(key.clone()).or_default().clone();
-    let turn = match flight.try_lock_arc() {
-        Some(turn) => turn,
-        None => ctx.db.released(|| Ok(flight.lock_arc()))?,
+    let flight = {
+        let mut all = flights.0.lock();
+        let entry = all.entry(key.clone()).or_insert_with(|| FlightEntry { lock: Arc::new(Mutex::new(())), users: 0 });
+        entry.users += 1;
+        entry.lock.clone()
     };
-    let _landing = Landing { flights: &flights, key: &key, _turn: turn };
+    let user = FlightUser { flights: &flights, key: &key };
+    let (turn, waited) = match flight.try_lock_arc() {
+        Some(turn) => (turn, false),
+        None => (ctx.db.released(|| Ok(flight.lock_arc()))?, true),
+    };
+    let _landing = Landing { _turn: turn, _user: user };
     if let Some(r) = hit() {
         return Ok(r);
     }
-    let r = handler(ctx, c)?;
+    // Re-align DB snapshot and `Content` if this reader released SQLite while waiting on another flight.
+    let refreshed;
+    let run_ctx = if waited { refreshed = ctx.refresh_read(); &refreshed } else { ctx };
+    let r = handler(run_ctx, c)?;
     // Cache only the encoded JSON, never the per-request headers.
     if !r.encoded {
         return Ok(r);
     }
-    ctx.app.cache.lock().set(&key, r.status, r.body.clone(), ctx.now());
+    run_ctx.app.cache.lock().set(&key, r.status, r.body.clone(), run_ctx.now());
     Ok(reply(r.status, r.body, CACHE_MS / 1000))
 }
 
@@ -469,12 +558,17 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
 const HEALTHZ_BURST: f64 = 20.0;
 const HEALTHZ_PER_MINUTE: f64 = 60.0;
 
+/// Whether a `/healthz` probe from this address is within its rate (does not require a DB connection).
+pub fn healthz_allowed_app(app: &App, forwarded_for: Option<&str>) -> bool {
+    let Some(xff) = forwarded_for.filter(|x| !x.is_empty()) else { return true };
+    let key = format!("healthz:{}", addr_key_app(app, Some(xff)));
+    app.ip_limiter.lock().take(&key, HEALTHZ_BURST, HEALTHZ_PER_MINUTE / MIN as f64, app.host.now(), "healthz").is_ok()
+}
+
 /// Whether a `/healthz` probe from this address is within its rate. A probe with no `X-Forwarded-For` did not come through
 /// the CDN (the host's own check) and is never limited.
 pub fn healthz_allowed(ctx: &Ctx, forwarded_for: Option<&str>) -> bool {
-    let Some(xff) = forwarded_for.filter(|x| !x.is_empty()) else { return true };
-    let key = format!("healthz:{}", addr_key_of(ctx, Some(xff)));
-    ctx.app.ip_limiter.lock().take(&key, HEALTHZ_BURST, HEALTHZ_PER_MINUTE / MIN as f64, ctx.now(), "healthz").is_ok()
+    healthz_allowed_app(&ctx.app, forwarded_for)
 }
 
 #[cfg(test)]
@@ -535,7 +629,7 @@ mod tests {
             std::thread::scope(|s| for n in 0..20 {
                 let (app, reader) = (&app, &readers[n % 2]);
                 s.spawn(move || {
-                    let raw = RawRequest { method: "GET".into(), path: "/api/v1/status".into(), query: String::new(), headers: vec![("x-forwarded-for".into(), format!("10.0.{round}.{n}"))], body: vec![] };
+                    let raw = RawRequest { method: "GET".into(), path: "/api/v1/status".into(), query: String::new(), headers: vec![("x-forwarded-for".into(), format!("10.0.{round}.{n}"))], body: vec![], ..Default::default() };
                     let c = TaskRequest { path: raw.path.clone(), raw, query: vec![], request_id: String::new(), params: vec![] };
                     let r = snapshot_cache(&app.ctx(Db::hold_reader(reader)), &c, slow).unwrap();
                     assert_eq!(*r.body, *format!("{{\"made\":{round}}}").as_bytes());

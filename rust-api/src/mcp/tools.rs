@@ -7,9 +7,9 @@ use crate::{
     checker::{
         envelope::{envelope, new_boundary}, finding_web::{FindingWebOptions, LineageTreeNode, SyntheticTask, build_finding_web, lineage_tree, synthetic_task_lineage_tree},
         follow_ups::{check_follow_up_task_bounds, follow_up_policy, follow_up_task_bounds, normalise_text},
-        frontmatter::parse_front_matter, ids::{is_url, node_type, type_of_id}, issues::{Issue, Level, err, flag},
+        frontmatter::parse_front_matter_with_meta, ids::{is_url, node_type, type_of_id}, issues::{Issue, Level, err, flag},
         knowledge_web::{TopicCluster, compare_source_pin, is_current_topic, research_source_preview}, links::link_allowed, lint_content::lint_content, lint_quotes::lint_quotes, locus::strip_pin,
-        model::STRATA, pins::{build_pin_map, check_node_pin_citations}, plain_writing::check_plain_writing, pr::{BranchInfo, check_graveyard_task_required, check_record_task_binding, parse_branch}, schema::{node_kind_of, validate_record}, text::{locale_cmp, neutralize, tokens},
+        model::STRATA, pins::{build_pin_map, check_node_pin_citations}, plain_writing::check_plain_writing, pr::{BranchInfo, check_graveyard_task_required, check_record_task_binding, parse_branch}, schema::{node_kind_of, validate_record_with_nonfinite}, text::{locale_cmp, neutralize, tokens},
         validate::{extract_mentioned_prior_ids, prefix_of_record_id, record_target_anchors, requires_guardrail_disclosure, requires_prior_work_citation, seq_of_record_id},
     },
     context::Ctx, implementers::{EntryFilter, entries_with, subject_view}, issue_map::{CallerFilterInput, SearchOpenTasksOptions, build_open_tasks_map, check_task_claimability, search_open_tasks}, js,
@@ -966,12 +966,12 @@ fn draft_branch_context(a: &Object) -> ToolResult<Option<BranchInfo>> {
 
 fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option<&BranchInfo>) -> Res<Vec<Issue>> {
     static RECORD_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[A-Z]+-").unwrap());
-    let (data, body) = match parse_front_matter(content, path) {
+    let (data, body, nonfinite) = match parse_front_matter_with_meta(content, path) {
         Ok(parsed) => parsed,
         Err(message) => return Ok(vec![err(path, "frontmatter.malformed", js::slice(&message, 0, 300))]),
     };
     let empty = Object::new();
-    let mut issues = validate_record(kind, path, data.as_object().unwrap_or(&empty));
+    let mut issues = validate_record_with_nonfinite(kind, path, data.as_object().unwrap_or(&empty), &nonfinite);
     let string = |k: &str| data.get(k).and_then(Value::as_str);
     let agent = data.get("agent").filter(|a| a.is_object());
     if kind != "withdrawal" && requires_guardrail_disclosure(agent, data.get("created")) && agent.is_some_and(|a| !a.get("guardrail_encountered").is_some_and(Value::is_boolean)) {
@@ -1264,19 +1264,26 @@ fn check_task_claim(ctx: &Ctx, a: &Object, boundary: &str, caller: &ToolCaller) 
     check_task_claimability(ctx, id, &caller_filter(a, caller), Some(boundary))?.map_or_else(|| refuse(format!("task_id: no task {id}")), Ok)
 }
 
-/// Tools answered from the corpus alone (`WORKER_TOOLS`). They only read, and building the corpus takes a second, so an
-/// anonymous call of one does not hold the writer.
-pub fn is_worker_call(body: &[u8]) -> bool {
-    const TOOLS: [&str; 13] = [
-        "search", "get", "graph_neighbors", "list_findings", "list_leads", "list_follow_ups", "coverage", "baseline", "context_pack", "atlas_map", "topic_synthesis", "lineage_tree",
-        "duplicate_check",
-    ];
-    // Larger than any limit on these requests: they are refused before they are read.
+/// Whether an authenticated MCP POST invokes one of the two tools that write to SQLite (`ask_question` or `report_bug`).
+/// Uses a targeted `serde::Deserialize` that skips all other fields without allocating a full `Value` tree.
+pub fn is_write_mcp_call(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Head {
+        #[serde(default)]
+        method: Option<String>,
+        #[serde(default)]
+        params: Option<Params>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Params {
+        #[serde(default)]
+        name: Option<String>,
+    }
     if body.len() > 256 * 1024 {
         return false;
     }
-    let name = std::str::from_utf8(body).ok().and_then(js::parse).filter(|m| m["method"] == "tools/call").and_then(|m| Some(m["params"]["name"].as_str()?.to_owned()));
-    name.is_some_and(|n| TOOLS.contains(&n.as_str()))
+    let Ok(head) = serde_json::from_slice::<Head>(body) else { return false };
+    head.method.as_deref() == Some("tools/call") && matches!(head.params.and_then(|p| p.name).as_deref(), Some("ask_question" | "report_bug"))
 }
 
 pub fn to_text(v: &Value, advice: &str) -> ToolResult<String> {

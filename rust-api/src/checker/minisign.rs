@@ -47,8 +47,8 @@ pub fn minisign_verify(message: &[u8], signature_file: &str, pubkey: &str) -> Mi
         if sig[2..10] != key[2..10] {
             return Err("key-id-mismatch");
         }
+        let verifying = VerifyingKey::from_bytes(key[10..].try_into().unwrap()).map_err(|_| "bad-public-key")?;
         trusted_comment = Some(trusted.to_owned());
-        let verifying = VerifyingKey::from_bytes(key[10..].try_into().unwrap()).map_err(|_| "signature-mismatch")?;
         let verifies = |message: &[u8], signature: &[u8]| {
             use ed25519_dalek::Verifier;
             Signature::from_slice(signature).is_ok_and(|s| verifying.verify(message, &s).is_ok())
@@ -161,5 +161,11 @@ mod tests {
         let ring = format!(r#"{{"keys":[{{"key_id":"0807060504030201","pubkey":"{pubkey}","status":"retired","valid_from":null,"valid_until":"2026-12-10"}},{{"key_id":"X","pubkey":"{pubkey}","status":"current"}}]}}"#);
         let ring = parse_keyring(&ring);
         assert_eq!((ring.len(), minisign_verify_keyring(message, &plain, &ring, date.as_deref())), (1, Err("key-not-valid-for-version")));
+        // Off-curve Ed25519 key (y = 2 is not a valid compressed Edwards point): bad-public-key with no trusted_comment.
+        let mut off_curve = [0u8; 32];
+        off_curve[0] = 2;
+        let bad_pub = b64(&[b"Ed", &id[..], &off_curve[..]].concat());
+        let bad = minisign_verify(message, &plain, &bad_pub);
+        assert_eq!((bad.result, bad.trusted_comment), (Err("bad-public-key"), None));
     }
 }

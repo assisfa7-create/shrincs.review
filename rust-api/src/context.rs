@@ -259,7 +259,14 @@ impl App {
     /// Commits a transaction that replaces the content. `work` gives the new content and the `seq` of an audit entry of its own.
     /// The caller holds the writer until this returns.
     pub fn publish<T>(&self, db: &Db, work: impl FnOnce() -> Res<(T, Content, i64)>) -> Res<T> {
+        struct ClearNext<'a>(&'a Mutex<Publication>);
+        impl Drop for ClearNext<'_> {
+            fn drop(&mut self) {
+                self.0.lock().next = None;
+            }
+        }
         let mut new = None;
+        let _clear = ClearNext(&self.publication);
         let out = db.tx(|| {
             let (out, content, seq) = work()?;
             self.publication.lock().next = Some((content.clone(), seq));
@@ -272,6 +279,8 @@ impl App {
             p.generation += 1;
             *self.content.write() = new;
         }
+        drop(p);
+        std::mem::forget(_clear);
         out
     }
 }
@@ -377,11 +386,22 @@ impl Ctx {
     pub fn content(&self) -> Content {
         match &self.staged { Some(s) => s.borrow().clone(), None => self.app.content.read().clone() }
     }
+    /// Re-starts a reader snapshot aligned with `App::content` (used after `db.released(...)`).
+    pub fn refresh_read(&self) -> Ctx {
+        if !self.db.is_reader() {
+            return self.clone();
+        }
+        self.db.end_snapshot();
+        let c = self.app.begin_read(&self.db);
+        Ctx { policy: c.policy, governance: c.governance, repo: c.repo, repo_root: c.repo_root, ..self.clone() }
+    }
     /// Runs an import on staged content and puts the result in force, also after a failure: TypeScript leaves what the import
     /// had assigned by then.
     pub fn replacing<T>(&self, import: impl FnOnce(&Ctx) -> Res<T>) -> Res<T> {
         let ctx = self.staged();
         let out = import(&ctx);
+        let mut p = self.app.publication.lock();
+        p.generation += 1;
         *self.app.content.write() = ctx.content();
         out
     }

@@ -6,8 +6,16 @@
 //! for text is handled here: U+0085, U+2028 and U+2029 end no line, and `"\ud83d\ude00"` is one character.
 use crate::{js, util::Object};
 use serde_json::Value;
-use std::{borrow::Cow, ffi::CStr, mem::MaybeUninit, sync::LazyLock};
+use std::{borrow::Cow, collections::HashMap, ffi::CStr, mem::MaybeUninit, sync::LazyLock};
 use unsafe_libyaml as unsafe_yaml;
+
+/// Non-finite YAML 1.2 numeric scalars (`.nan`, `±.inf`, overflowing floats). JSON represents these as `null`,
+/// but schema validation must reject them as non-finite numbers rather than treating optional fields as absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NonFinite {
+    Nan,
+    Inf,
+}
 
 /// Deeper documents are refused, to bound the stack.
 const MAX_DEPTH: usize = 1_000;
@@ -55,6 +63,8 @@ struct Parser<'a> {
     lines: Vec<&'a str>,
     /// Replaced characters and what they stand for, see `Disguise`.
     disguise: &'a Disguise,
+    /// Field paths whose YAML scalar resolved to `.nan`, `±.inf`, or an overflowing float.
+    nonfinite: HashMap<String, NonFinite>,
 }
 
 impl Drop for Parser<'_> {
@@ -80,7 +90,7 @@ impl<'a> Parser<'a> {
             unsafe_yaml::yaml_parser_set_encoding(parser.as_mut_ptr(), unsafe_yaml::YAML_UTF8_ENCODING);
             unsafe_yaml::yaml_parser_set_input_string(parser.as_mut_ptr(), text.as_ptr(), text.len() as u64);
         }
-        Ok(Parser { sys: parser, text, lines: text.split('\n').collect(), disguise })
+        Ok(Parser { sys: parser, text, lines: text.split('\n').collect(), disguise, nonfinite: HashMap::new() })
     }
 
     fn next(&mut self) -> Result<(Event, Place), String> {
@@ -155,7 +165,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `indent`: the column of the block collection that holds the node, which every line of the node must be right of.
-    fn value(&mut self, event: Event, place: &Place, indent: Option<u64>, depth: usize) -> Result<Value, String> {
+    fn value(&mut self, event: Event, place: &Place, indent: Option<u64>, depth: usize, field: &str) -> Result<Value, String> {
         if depth > MAX_DEPTH {
             return Err("nested too deeply".into());
         }
@@ -169,14 +179,23 @@ impl<'a> Parser<'a> {
         }
         let indent = if place.block { Some(place.column) } else { None };
         match event {
-            Event::Scalar { text, style, tag } => Ok(scalar(text, style == Style::Plain, tag.as_deref())),
+            Event::Scalar { text, style, tag } => {
+                let (v, nf) = scalar(text, style == Style::Plain, tag.as_deref());
+                if let Some(nf) = nf {
+                    self.nonfinite.insert(field.to_owned(), nf);
+                }
+                Ok(v)
+            }
             Event::Alias => Err("Alias resolution is disabled".into()),
             Event::Sequence => {
                 let mut out = vec![];
                 loop {
                     match self.next()? {
                         (Event::SequenceEnd, _) => return Ok(Value::Array(out)),
-                        (e, at) => out.push(self.value(e, &at, indent, depth + 1)?),
+                        (e, at) => {
+                            let child = format!("{field}[{}]", out.len());
+                            out.push(self.value(e, &at, indent, depth + 1, &child)?);
+                        }
                     }
                 }
             }
@@ -190,7 +209,7 @@ impl<'a> Parser<'a> {
                     if at.anchor && matches!(&event, Event::Scalar { text, style: Style::Plain, .. } if text.is_empty()) {
                         return Err(format!("Anchor ending in : is ambiguous at line {}", at.line));
                     }
-                    let key = self.value(event, &at, None, depth + 1)?;
+                    let key = self.value(event, &at, None, depth + 1, "")?;
                     let name = match &key {
                         Value::Null => String::new(),
                         Value::Array(_) | Value::Object(_) => return Err(format!("a list or mapping is a key at line {}", at.line)),
@@ -201,8 +220,9 @@ impl<'a> Parser<'a> {
                         return Err(format!("Map keys must be unique at line {}, column {}:\n\n{}\n", at.line, at.column + 1, self.source(&at)));
                     }
                     keys.push(key);
+                    let child = if field.is_empty() { name.clone() } else { format!("{field}.{name}") };
                     let (event, at) = self.next()?;
-                    let value = self.value(event, &at, indent, depth + 1)?;
+                    let value = self.value(event, &at, indent, depth + 1, &child)?;
                     out.insert(name, value);
                 }
             }
@@ -216,9 +236,131 @@ impl<'a> Parser<'a> {
 struct Disguise {
     /// A private-use character that the text does not have, for each line end of YAML 1.1 that it does have.
     breaks: Vec<(char, char)>,
-    /// `\U0001F600` and the two escapes it replaces; for half of a character, its escape in the form of `js`. They are put
-    /// back where a backslash is no escape.
-    pairs: Vec<(String, String)>,
+}
+
+/// Rewrites surrogate pairs and lone surrogate escapes only inside double-quoted YAML scalars, leaving single-quoted,
+/// plain, and block scalars untouched so literal `\u...` / `\U...` sequences are never corrupted.
+fn rewrite_double_quoted_escapes(text: &str, pair: &regex::Regex) -> String {
+    let rewrite = |chunk: &str| {
+        pair.replace_all(chunk, |m: &regex::Captures| {
+            let code = |s: &str| u32::from_str_radix(s, 16).unwrap();
+            let whole = match (m.get(1), m.get(3), m.get(4)) {
+                (Some(high), ..) => 0x10000 + ((code(high.as_str()) & 0x3ff) << 10) + (code(&m[2]) & 0x3ff),
+                (_, Some(half), _) => {
+                    let f = if m[0][..m[0].len() - 3].ends_with('d') { 'f' } else { 'F' };
+                    return format!("\\U0010{f}{}", half.as_str());
+                }
+                (.., Some(real)) => code(real.as_str()),
+                _ => return m[0].to_owned(),
+            };
+            let whole = char::from_u32(whole).expect("a character");
+            js::from_utf8(whole.to_string().as_bytes()).chars().map(|c| format!("\\U{:08X}", u32::from(c))).collect()
+        }).into_owned()
+    };
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut line_start = true;
+    let mut line_indent = 0usize;
+    let mut block_indent: Option<usize> = None;
+    let is_delim = |idx: usize| idx == 0 || matches!(b[idx - 1], b' ' | b'\t' | b'\n' | b'\r' | b':' | b',' | b'[' | b'{' | b'-' | b'?');
+    while i < b.len() {
+        if line_start {
+            line_start = false;
+            let mut ind = i;
+            while ind < b.len() && b[ind] == b' ' {
+                ind += 1;
+            }
+            line_indent = ind - i;
+            if let Some(bi) = block_indent {
+                let empty = ind == b.len() || b[ind] == b'\n' || b[ind] == b'\r';
+                if empty || line_indent > bi {
+                    let mut end = ind;
+                    while end < b.len() && b[end] != b'\n' {
+                        end += 1;
+                    }
+                    if end < b.len() {
+                        end += 1;
+                    }
+                    out.push_str(&text[i..end]);
+                    i = end;
+                    line_start = true;
+                    continue;
+                }
+                block_indent = None;
+            }
+        }
+        match b[i] {
+            b'\n' => {
+                out.push('\n');
+                i += 1;
+                line_start = true;
+            }
+            b'#' if i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'\n' | b'\r') => {
+                let start = i;
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                out.push_str(&text[start..i]);
+            }
+            b'\'' if is_delim(i) => {
+                let start = i;
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\'' {
+                        i += 1;
+                        if i < b.len() && b[i] == b'\'' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&text[start..i]);
+            }
+            b'"' if is_delim(i) => {
+                let start = i;
+                i += 1;
+                while i < b.len() {
+                    match b[i] {
+                        b'\\' if i + 1 < b.len() => i += 2,
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                out.push_str(&rewrite(&text[start..i]));
+            }
+            b'|' | b'>' if is_delim(i) => {
+                let start = i;
+                let mut j = i + 1;
+                while j < b.len() && matches!(b[j], b'+' | b'-' | b'0'..=b'9' | b' ' | b'\t') {
+                    j += 1;
+                }
+                let is_block = j == b.len() || b[j] == b'\n' || b[j] == b'\r' || (b[j] == b'#' && matches!(b[j - 1], b' ' | b'\t'));
+                if is_block {
+                    while j < b.len() && b[j] != b'\n' {
+                        j += 1;
+                    }
+                    out.push_str(&text[start..j]);
+                    i = j;
+                    block_indent = Some(line_indent);
+                } else {
+                    out.push(b[i] as char);
+                    i += 1;
+                }
+            }
+            _ => {
+                let ch = text[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
 }
 
 impl Disguise {
@@ -237,82 +379,68 @@ impl Disguise {
                 d.breaks.push((stand_in, c));
             }
         }
-        if (text.contains("\\u") || text.contains("\\U")) && PAIR.is_match(&text) {
-            text = Cow::Owned(PAIR.replace_all(&text, |m: &regex::Captures| {
-                let code = |s: &str| u32::from_str_radix(s, 16).unwrap();
-                let whole = match (m.get(1), m.get(3), m.get(4)) {
-                    (Some(high), ..) => 0x10000 + ((code(high.as_str()) & 0x3ff) << 10) + (code(&m[2]) & 0x3ff),
-                    // The same digits, so that `\uD83D` and `\ud83d` can both be put back.
-                    (_, Some(half), _) => {
-                        let f = if m[0][..m[0].len() - 3].ends_with('d') { 'f' } else { 'F' };
-                        let one = format!("\\U0010{f}{}", half.as_str());
-                        d.pairs.push((one.clone(), m[0].to_owned()));
-                        return one;
-                    }
-                    (.., Some(real)) => code(real.as_str()),
-                    _ => return m[0].to_owned(),
-                };
-                let whole = char::from_u32(whole).expect("a character");
-                let one: String = js::from_utf8(whole.to_string().as_bytes()).chars().map(|c| format!("\\U{:08X}", u32::from(c))).collect();
-                d.pairs.push((one.clone(), m[0].to_owned()));
-                one
-            }).into_owned());
-            // A character written as two halves goes before either half.
-            d.pairs.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
+        if (text.contains("\\u") || text.contains("\\U")) && text.contains('"') && PAIR.is_match(&text) {
+            text = Cow::Owned(rewrite_double_quoted_escapes(&text, &PAIR));
         }
         (text, d)
     }
-    fn remove(&self, mut s: String, style: Style) -> String {
+    fn remove(&self, mut s: String, _style: Style) -> String {
         for (stand_in, c) in self.breaks.iter().filter(|b| s.contains(b.0)).collect::<Vec<_>>() {
             s = s.replace(*stand_in, &c.to_string());
-        }
-        for (one, pair) in self.pairs.iter().filter(|_| style != Style::Double) {
-            s = s.replace(one, pair);
         }
         s
     }
 }
 
-/// The value of a scalar: YAML 1.2 core schema.
-fn scalar(text: String, plain: bool, tag: Option<&str>) -> Value {
+/// The value of a scalar: YAML 1.2 core schema, plus a non-finite tag when `.nan`, `±.inf`, or an overflowing float was parsed.
+fn scalar(text: String, plain: bool, tag: Option<&str>) -> (Value, Option<NonFinite>) {
     if !plain && tag.is_none() {
-        return text.into();
+        return (text.into(), None);
     }
     match tag {
-        None => resolve(&text).unwrap_or_else(|| text.into()),
+        None => resolve(&text).unwrap_or_else(|| (text.into(), None)),
         // `!!int 5` and the like take the value when it has the type that the tag names; anything else stays text.
         Some(tag) => match (tag.strip_prefix("tag:yaml.org,2002:"), resolve(&text)) {
-            (Some("null"), Some(v @ Value::Null)) | (Some("bool"), Some(v @ Value::Bool(_))) | (Some("int" | "float"), Some(v @ Value::Number(_))) => v,
-            _ => text.into(),
+            (Some("null"), Some((v @ Value::Null, None))) | (Some("bool"), Some((v @ Value::Bool(_), None))) => (v, None),
+            (Some("int"), Some((v @ Value::Number(_), None))) => (v, None),
+            (Some("float"), Some((v @ Value::Number(_), None))) => (v, None),
+            (Some("float"), Some((Value::Null, Some(nf)))) => (Value::Null, Some(nf)),
+            _ => (text.into(), None),
         },
     }
 }
 
-fn resolve(text: &str) -> Option<Value> {
+fn resolve(text: &str) -> Option<(Value, Option<NonFinite>)> {
     static FLOAT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?$").unwrap());
     match text {
-        "" | "~" | "null" | "Null" | "NULL" => return Some(Value::Null),
-        "true" | "True" | "TRUE" => return Some(true.into()),
-        "false" | "False" | "FALSE" => return Some(false.into()),
+        "" | "~" | "null" | "Null" | "NULL" => return Some((Value::Null, None)),
+        "true" | "True" | "TRUE" => return Some((true.into(), None)),
+        "false" | "False" | "FALSE" => return Some((false.into(), None)),
         // An infinity or NaN, which JSON writes as null.
-        ".nan" | ".NaN" | ".NAN" => return Some(Value::Null),
+        ".nan" | ".NaN" | ".NAN" => return Some((Value::Null, Some(NonFinite::Nan))),
         _ => {}
     }
     if !text.as_bytes()[0].is_ascii_digit() && !matches!(text.as_bytes()[0], b'-' | b'+' | b'.') {
         return None;
     }
     if matches!(text.trim_start_matches(['-', '+']), ".inf" | ".Inf" | ".INF") && text.len() <= 5 {
-        return Some(Value::Null);
+        return Some((Value::Null, Some(NonFinite::Inf)));
     }
     let digits = |prefix: &str, radix: u32| {
         let d = text.strip_prefix(prefix).filter(|d| !d.is_empty() && d.chars().all(|c| c.is_digit(radix)))?;
-        Some(js::num(d.chars().fold(0.0, |n, c| n * f64::from(radix) + f64::from(c.to_digit(radix).unwrap()))))
+        let n = d.chars().fold(0.0, |n, c| n * f64::from(radix) + f64::from(c.to_digit(radix).unwrap()));
+        Some(if n.is_finite() { (js::num(n), None) } else { (Value::Null, Some(NonFinite::Inf)) })
     };
-    digits("0x", 16).or_else(|| digits("0o", 8)).or_else(|| FLOAT.is_match(text).then(|| js::num(js::to_number(text))))
+    digits("0x", 16).or_else(|| digits("0o", 8)).or_else(|| {
+        FLOAT.is_match(text).then(|| {
+            let n = js::to_number(text);
+            if n.is_finite() { (js::num(n), None) } else { (Value::Null, Some(NonFinite::Inf)) }
+        })
+    })
 }
 
-/// The one document of `text`, with JavaScript's numbers and key order. The error says what is wrong, and where when it can.
-pub fn parse(text: &str) -> Result<Value, String> {
+/// The one document of `text`, with JavaScript's numbers, key order, and a map of non-finite numeric scalar paths.
+pub fn parse_with_nonfinite(text: &str) -> Result<(Value, HashMap<String, NonFinite>), String> {
     let (text, disguise) = Disguise::new(text);
     let mut p = Parser::new(&text, &disguise)?;
     let mut out = None;
@@ -322,14 +450,19 @@ pub fn parse(text: &str) -> Result<Value, String> {
             Event::DocumentStart if out.is_some() => return Err("Source contains multiple documents; please use YAML.parseAllDocuments()".into()),
             Event::DocumentStart => {
                 let (event, at) = p.next()?;
-                out = Some(p.value(event, &at, None, 0)?);
+                out = Some(p.value(event, &at, None, 0, "")?);
             }
             _ => break,
         }
     }
     let mut v = out.unwrap_or(Value::Null);
     js::normalise(&mut v);
-    Ok(v)
+    Ok((v, std::mem::take(&mut p.nonfinite)))
+}
+
+/// The one document of `text`, with JavaScript's numbers and key order. The error says what is wrong, and where when it can.
+pub fn parse(text: &str) -> Result<Value, String> {
+    parse_with_nonfinite(text).map(|(v, _)| v)
 }
 
 #[cfg(test)]
@@ -370,5 +503,24 @@ mod tests {
         assert_eq!(parse("a:\n  b: 1\n  b: 2").unwrap_err(), "Map keys must be unique at line 3, column 3:\n\n  b: 1\n  b: 2\n  ^\n");
         let long = "x".repeat(90);
         assert_eq!(parse(&format!("{{a: {long}, a: 1}}")).unwrap_err(), format!("Map keys must be unique at line 1, column 97:\n\n…{}, a: 1}}\n{}^\n", "x".repeat(72), " ".repeat(75)));
+    }
+
+    #[test]
+    fn nonfinite_and_single_quoted_surrogates() {
+        let doc = "a: \"\\uD83D\\uDE00\"\nb: '\\ud83d\\ude00'\nc: '\\U0001F600'\n";
+        let v = parse(doc).unwrap();
+        assert_eq!(v["a"], "😀");
+        assert_eq!(v["b"], r"\ud83d\ude00");
+        assert_eq!(v["c"], r"\U0001F600");
+        let (v, nf) = parse_with_nonfinite("review_round: .inf\nnarrower_claim: .nan\nfinder_confidence: -.inf\n").unwrap();
+        assert_eq!(v["review_round"], Value::Null);
+        assert_eq!(nf.get("review_round"), Some(&NonFinite::Inf));
+        assert_eq!(nf.get("narrower_claim"), Some(&NonFinite::Nan));
+        assert_eq!(nf.get("finder_confidence"), Some(&NonFinite::Inf));
+        let issues = crate::checker::schema::validate_record_with_nonfinite("review", "reviews/REV-000001.md", v.as_object().unwrap(), &nf);
+        assert!(issues.iter().any(|i| i.rule == "schema.type" && i.message.contains("review_round")), "{issues:?}");
+        assert!(issues.iter().any(|i| i.rule == "schema.type" && i.message.contains("narrower_claim")), "{issues:?}");
+        let f_issues = crate::checker::schema::validate_record_with_nonfinite("finding", "findings/FND-000001/FND-000001.md", v.as_object().unwrap(), &nf);
+        assert!(f_issues.iter().any(|i| i.rule == "schema.range" && i.message.contains("finder_confidence")), "{f_issues:?}");
     }
 }
